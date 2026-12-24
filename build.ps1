@@ -2,7 +2,7 @@ param(
     [ValidateSet("all", "lint", "test", "wasm")]
     [string]$Target = "all",
     [string]$ClientId = "",
-    [string]$Version = "0.1.0"
+    [string]$Version = "0.2.0"
 )
 
 $ErrorActionPreference = "Stop"

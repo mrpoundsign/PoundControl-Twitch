@@ -34,6 +34,18 @@ func pcHTTPRequest(reqPtr, reqLen, respPtr, respCap uint32) int32
 //go:wasmimport poundcontrol pc_set_timer
 func pcSetTimer(idPtr, idLen, ctxPtr, ctxLen, intervalMs uint32) int32
 
+//go:wasmimport poundcontrol pc_ws_connect
+func pcWSConnect(reqPtr, reqLen uint32) int32
+
+//go:wasmimport poundcontrol pc_ws_send
+func pcWSSend(idPtr, idLen, msgPtr, msgLen uint32) int32
+
+//go:wasmimport poundcontrol pc_ws_close
+func pcWSClose(idPtr, idLen uint32) int32
+
+//go:wasmimport poundcontrol pc_set_dynamic_options
+func pcSetDynamicOptions(keyPtr, keyLen, optsPtr, optsLen uint32) int32
+
 const (
 	initialGlobalBufSize = 16 * 1024
 	httpRespBufSize      = 320 * 1024 // > 256 KiB host body cap + JSON envelope & headers
@@ -175,6 +187,30 @@ func pcOnConfigAction(ptr, size uint32) int32 {
 	return 0
 }
 
+//go:wasmexport pc_on_start
+func pcOnStart() int32 {
+	if err := getPlugin().OnStart(); err != nil {
+		return -1
+	}
+	return 0
+}
+
+//go:wasmexport pc_on_ws_event
+func pcOnWSEvent(ptr, size uint32) int32 {
+	raw, ok := readHostSlice(ptr, size)
+	if !ok {
+		return -1
+	}
+	var ev twitch.WSEvent
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return -2
+	}
+	if err := getPlugin().OnWSEvent(ev); err != nil {
+		return -3
+	}
+	return 0
+}
+
 type wasmHost struct {
 	httpMu  sync.Mutex
 	httpBuf []byte
@@ -290,6 +326,65 @@ func (h *wasmHost) SetTimer(timerID, ctxID string, intervalMs uint32) error {
 	runtime.KeepAlive(ctxBytes)
 	if rc != 0 {
 		return fmt.Errorf("pc_set_timer failed: %d", rc)
+	}
+	return nil
+}
+
+func (h *wasmHost) WSConnect(req twitch.WSConnectRequest) error {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	rp, rl := bytesPtrLen(raw)
+	rc := pcWSConnect(rp, rl)
+	runtime.KeepAlive(raw)
+	if rc != 0 {
+		return fmt.Errorf("pc_ws_connect failed: %d", rc)
+	}
+	return nil
+}
+
+func (h *wasmHost) WSSend(connID, msg string) error {
+	idBytes := []byte(connID)
+	msgBytes := []byte(msg)
+	ip, il := bytesPtrLen(idBytes)
+	mp, ml := bytesPtrLen(msgBytes)
+	rc := pcWSSend(ip, il, mp, ml)
+	runtime.KeepAlive(idBytes)
+	runtime.KeepAlive(msgBytes)
+	if rc != 0 {
+		return fmt.Errorf("pc_ws_send failed: %d", rc)
+	}
+	return nil
+}
+
+func (h *wasmHost) WSClose(connID string) error {
+	idBytes := []byte(connID)
+	ip, il := bytesPtrLen(idBytes)
+	rc := pcWSClose(ip, il)
+	runtime.KeepAlive(idBytes)
+	if rc != 0 {
+		return fmt.Errorf("pc_ws_close failed: %d", rc)
+	}
+	return nil
+}
+
+func (h *wasmHost) SetDynamicOptions(key string, opts []twitch.SelectOption) error {
+	if opts == nil {
+		opts = []twitch.SelectOption{}
+	}
+	raw, err := json.Marshal(opts)
+	if err != nil {
+		return err
+	}
+	keyBytes := []byte(key)
+	kp, kl := bytesPtrLen(keyBytes)
+	op, ol := bytesPtrLen(raw)
+	rc := pcSetDynamicOptions(kp, kl, op, ol)
+	runtime.KeepAlive(keyBytes)
+	runtime.KeepAlive(raw)
+	if rc != 0 {
+		return fmt.Errorf("pc_set_dynamic_options failed: %d", rc)
 	}
 	return nil
 }

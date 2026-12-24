@@ -11,7 +11,23 @@ import "time"
 var DefaultClientID = "ihtyx8njcjifiv7lg2oxjmk49s0uxz"
 
 // PluginVersion can be overridden at build time via -ldflags.
-var PluginVersion = "0.1.1"
+var PluginVersion = "0.2.0"
+
+// WSConnectRequest mirrors PoundControl's GuestWSConnectRequest ABI.
+type WSConnectRequest struct {
+	ConnID    string            `json:"connId"`
+	URL       string            `json:"url"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	TimeoutMs int               `json:"timeoutMs,omitempty"`
+}
+
+// WSEvent mirrors PoundControl's GuestWSEvent ABI.
+type WSEvent struct {
+	ConnID string `json:"connId"`
+	Event  string `json:"event"` // "open", "message", "error", "closed"
+	Data   string `json:"data,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
 
 // HTTPRequest mirrors PoundControl's GuestHTTPRequest ABI.
 type HTTPRequest struct {
@@ -74,5 +90,9 @@ type Host interface {
 	Log(msg string)
 	HTTPRequest(req HTTPRequest) HTTPResponse
 	SetTimer(timerID, ctxID string, intervalMs uint32) error
+	WSConnect(req WSConnectRequest) error
+	WSSend(connID, msg string) error
+	WSClose(connID string) error
+	SetDynamicOptions(key string, opts []SelectOption) error
 	Now() time.Time
 }

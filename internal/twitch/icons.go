@@ -129,3 +129,11 @@ func IconViewerCount() string {
   <circle cx="72" cy="60" r="14" fill="#FFFFFF"/>
 </svg>`)
 }
+
+// IconChannelReward returns the Channel Point Reward coin/star icon.
+func IconChannelReward() string {
+	return svgDataURI(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144" width="144" height="144">
+  <circle cx="72" cy="62" r="36" fill="none" stroke="#FFFFFF" stroke-width="7"/>
+  <polygon points="72,38 79,54 96,56 83,67 87,84 72,75 57,84 61,67 48,56 65,54" fill="none" stroke="#FFFFFF" stroke-width="5" stroke-linejoin="round"/>
+</svg>`)
+}

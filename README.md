@@ -6,8 +6,9 @@
 
 A sandboxed WebAssembly (`.wasm`) Twitch plugin for [PoundControl](https://github.com/mrpoundsign/PoundControl), providing full Elgato Stream Deck Twitch parity using **Twitch OAuth 2.0 Device Code Grant Flow** (no client secret or local callback server required).
 
-## Actions Included (12)
+## Actions Included (13)
 
+- **Channel Point Reward** — Pause, resume, enable, or disable any custom Channel Point reward using a searchable live-synced dropdown (`pc_set_dynamic_options`) with real-time EventSub state updates. *(Requires Twitch Affiliate/Partner status and `channel:manage:redemptions` scope.)*
 - **Stream Title & Category** — Updates stream title, game/category (exact match with fuzzy category fallback), broadcast language, and tags.
 - **Chat Message** — Sends a preset message or command to your channel (or a configured target channel).
 - **Clear Chat** — Wipes chat messages.
@@ -15,11 +16,21 @@ A sandboxed WebAssembly (`.wasm`) Twitch plugin for [PoundControl](https://githu
 - **Followers-Only Chat** — Toggle / Force On / Force Off with configurable minimum follow duration (`0m`–`3mo`) and live status feedback.
 - **Sub-Only Chat** — Toggle / Force On / Force Off with live status feedback.
 - **Slow Chat** — Toggle / Force On / Force Off with configurable cooldown (`3s`–`120s`) and live status feedback.
-- **Shield Mode** — Toggle / Force On / Force Off Twitch Shield Mode with live status feedback.
+- **Shield Mode** — Toggle / Force On / Force Off Twitch Shield Mode with live EventSub status feedback.
 - **Play Ad** — Starts a `30s`–`180s` commercial break.
 - **Create Clip** — Creates a clip from the live broadcast, logs the clip URL, and optionally posts it to chat.
 - **Stream Marker** — Drops a VOD highlight marker with optional description.
-- **Viewer Count** — Displays live concurrent viewer count (or `Offline`) on a shared background polling timer; press to refresh immediately.
+- **Viewer Count** — Displays live concurrent viewer count (or `Offline`) with instant EventSub online/offline transitions plus a lightweight polling timer; press to refresh immediately.
+
+## Real-Time Updates (EventSub WebSocket)
+
+On PoundControl v0.2.0+, the plugin connects directly to `wss://eventsub.wss.twitch.tv/ws` for instant state updates without aggressive polling:
+- `channel.shield_mode.begin` / `channel.shield_mode.end`
+- `stream.online` / `stream.offline`
+- `channel.update`
+- `channel.channel_points_custom_reward.add` / `.update` / `.remove`
+
+Existing users upgrading from `v0.1.x` will automatically see **Re-Authorize with Twitch** under **Settings → Twitch** (no need to sign out first) to grant the new `channel:manage:redemptions` scope for Channel Point rewards. Revoked or expired sessions are also detected automatically.
 
 ## Building
 

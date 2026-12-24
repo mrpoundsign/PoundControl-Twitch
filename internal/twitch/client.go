@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -15,8 +16,8 @@ const (
 
 	deviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
 
-	// All Twitch OAuth scopes required for full Elgato Stream Deck Twitch parity.
-	requiredScopes = "channel:manage:broadcast channel:edit:commercial clips:edit user:write:chat moderator:manage:chat_messages moderator:manage:chat_settings moderator:manage:shield_mode"
+	// All Twitch OAuth scopes required for full Elgato Stream Deck Twitch parity plus Channel Point reward management.
+	requiredScopes = "channel:manage:broadcast channel:edit:commercial clips:edit user:write:chat moderator:manage:chat_messages moderator:manage:chat_settings moderator:manage:shield_mode channel:manage:redemptions"
 
 	httpTimeoutMs = 3500
 	expirySkewSec = 60
@@ -28,6 +29,7 @@ var (
 	ErrAuthPending      = errors.New("authorization pending")
 	ErrSlowDown         = errors.New("slow down polling")
 	ErrDeviceExpired    = errors.New("device code expired or denied")
+	ErrAuthExpired      = errors.New("twitch session expired; sign in again")
 )
 
 // APIError captures a structured error response from Twitch OAuth or Helix APIs.
@@ -46,13 +48,40 @@ func (e *APIError) Error() string {
 
 // AuthState holds persisted OAuth credentials and user identity saved in plugin global settings.
 type AuthState struct {
-	ClientID     string `json:"clientId,omitempty"`
-	AccessToken  string `json:"accessToken,omitempty"`
-	RefreshToken string `json:"refreshToken,omitempty"`
-	ExpiresAt    int64  `json:"expiresAt,omitempty"`
-	UserID       string `json:"userId,omitempty"`
-	UserLogin    string `json:"userLogin,omitempty"`
-	DisplayName  string `json:"displayName,omitempty"`
+	ClientID     string   `json:"clientId,omitempty"`
+	AccessToken  string   `json:"accessToken,omitempty"`
+	RefreshToken string   `json:"refreshToken,omitempty"`
+	ExpiresAt    int64    `json:"expiresAt,omitempty"`
+	UserID       string   `json:"userId,omitempty"`
+	UserLogin    string   `json:"userLogin,omitempty"`
+	DisplayName  string   `json:"displayName,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
+}
+
+// ValidateResponse is returned by GET https://id.twitch.tv/oauth2/validate.
+type ValidateResponse struct {
+	ClientID  string   `json:"client_id"`
+	Login     string   `json:"login"`
+	Scopes    []string `json:"scopes"`
+	UserID    string   `json:"user_id"`
+	ExpiresIn int      `json:"expires_in"`
+}
+
+// MissingScopes returns any scopes required by this plugin version that are absent from granted.
+func MissingScopes(granted []string) []string {
+	have := make(map[string]struct{}, len(granted))
+	for _, s := range granted {
+		if norm := strings.ToLower(strings.TrimSpace(s)); norm != "" {
+			have[norm] = struct{}{}
+		}
+	}
+	var missing []string
+	for req := range strings.FieldsSeq(requiredScopes) {
+		if _, ok := have[strings.ToLower(req)]; !ok {
+			missing = append(missing, req)
+		}
+	}
+	return missing
 }
 
 func (a AuthState) IsSignedIn() bool {
@@ -138,6 +167,21 @@ type StreamInfo struct {
 	ViewerCount int
 	Title       string
 	GameName    string
+}
+
+// CustomReward represents a broadcaster custom Channel Point reward from Helix.
+type CustomReward struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Cost      int    `json:"cost"`
+	IsEnabled bool   `json:"is_enabled"`
+	IsPaused  bool   `json:"is_paused"`
+}
+
+// CustomRewardPatch carries partial updates for PATCH /helix/channel_points/custom_rewards.
+type CustomRewardPatch struct {
+	IsEnabled *bool `json:"is_enabled,omitempty"`
+	IsPaused  *bool `json:"is_paused,omitempty"`
 }
 
 // Client wraps Twitch OAuth2 Device Code Flow and Helix REST API calls over the sandboxed Host.
@@ -314,10 +358,80 @@ func (c *Client) RefreshAccessToken() error {
 	if tok.ExpiresIn > 0 {
 		c.auth.ExpiresAt = c.host.Now().Unix() + int64(tok.ExpiresIn)
 	}
+	if len(tok.Scope) > 0 {
+		c.auth.Scopes = slices.Clone(tok.Scope)
+	}
 	if c.onAuthSave != nil {
 		c.onAuthSave(c.auth)
 	}
 	return nil
+}
+
+// ValidateToken verifies the current access token and updates granted scopes via GET /oauth2/validate.
+// On 401 it attempts one token refresh; unrecoverable auth failures return ErrAuthExpired.
+func (c *Client) ValidateToken() (ValidateResponse, error) {
+	if !c.auth.IsSignedIn() {
+		return ValidateResponse{}, ErrNotAuthenticated
+	}
+
+	doValidate := func() HTTPResponse {
+		return c.host.HTTPRequest(HTTPRequest{
+			Method: "GET",
+			URL:    twitchAuthBase + "/oauth2/validate",
+			Headers: map[string]string{
+				"Authorization": "OAuth " + c.auth.AccessToken,
+			},
+			TimeoutMs: httpTimeoutMs,
+		})
+	}
+
+	resp := doValidate()
+	if err := checkHTTPTransport(resp); err != nil {
+		return ValidateResponse{}, err
+	}
+
+	if resp.Status == 401 {
+		if strings.TrimSpace(c.auth.RefreshToken) == "" {
+			return ValidateResponse{}, ErrAuthExpired
+		}
+		if err := c.RefreshAccessToken(); err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && (apiErr.Status == 400 || apiErr.Status == 401) {
+				return ValidateResponse{}, fmt.Errorf("%w: %w", ErrAuthExpired, err)
+			}
+			return ValidateResponse{}, err
+		}
+		resp = doValidate()
+		if err := checkHTTPTransport(resp); err != nil {
+			return ValidateResponse{}, err
+		}
+		if resp.Status == 401 {
+			return ValidateResponse{}, ErrAuthExpired
+		}
+	}
+
+	if resp.Status < 200 || resp.Status >= 300 {
+		return ValidateResponse{}, parseAPIError(resp)
+	}
+
+	var out ValidateResponse
+	if err := json.Unmarshal([]byte(resp.Body), &out); err != nil {
+		return ValidateResponse{}, fmt.Errorf("decode validate response: %w", err)
+	}
+	c.auth.Scopes = slices.Clone(out.Scopes)
+	if out.UserID != "" {
+		c.auth.UserID = out.UserID
+	}
+	if out.Login != "" {
+		c.auth.UserLogin = out.Login
+	}
+	if out.ExpiresIn > 0 {
+		c.auth.ExpiresAt = c.host.Now().Unix() + int64(out.ExpiresIn)
+	}
+	if c.onAuthSave != nil {
+		c.onAuthSave(c.auth)
+	}
+	return out, nil
 }
 
 // RevokeToken attempts a best-effort token revocation and clears local credentials while preserving ClientID.
@@ -390,12 +504,21 @@ func (c *Client) helixRequest(method, path string, body any) (HTTPResponse, erro
 	}
 
 	// Retry once after refreshing token on 401 Unauthorized.
-	if resp.Status == 401 && c.auth.RefreshToken != "" {
+	if resp.Status == 401 {
+		if strings.TrimSpace(c.auth.RefreshToken) == "" {
+			return resp, ErrAuthExpired
+		}
 		if err := c.RefreshAccessToken(); err == nil {
 			resp = doReq()
 			if err := checkHTTPTransport(resp); err != nil {
 				return resp, err
 			}
+		} else {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && (apiErr.Status == 400 || apiErr.Status == 401) {
+				return resp, fmt.Errorf("%w: %w", ErrAuthExpired, err)
+			}
+			return resp, err
 		}
 	}
 
@@ -785,6 +908,65 @@ func (c *Client) GetStream(broadcasterID string) (StreamInfo, error) {
 		Title:       s.Title,
 		GameName:    s.GameName,
 	}, nil
+}
+
+// GetCustomRewards fetches the signed-in broadcaster's custom Channel Point rewards.
+func (c *Client) GetCustomRewards() ([]CustomReward, error) {
+	broadcasterID, err := c.EnsureUserID()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.helixRequest("GET", "/helix/channel_points/custom_rewards?broadcaster_id="+url.QueryEscape(broadcasterID), nil)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Data []CustomReward `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(resp.Body), &payload); err != nil {
+		return nil, fmt.Errorf("decode custom rewards: %w", err)
+	}
+	return payload.Data, nil
+}
+
+// UpdateCustomReward updates the paused or enabled state of a custom Channel Point reward.
+func (c *Client) UpdateCustomReward(rewardID string, patch CustomRewardPatch) (CustomReward, error) {
+	broadcasterID, err := c.EnsureUserID()
+	if err != nil {
+		return CustomReward{}, err
+	}
+	q := url.Values{}
+	q.Set("broadcaster_id", broadcasterID)
+	q.Set("id", rewardID)
+	resp, err := c.helixRequest("PATCH", "/helix/channel_points/custom_rewards?"+q.Encode(), patch)
+	if err != nil {
+		return CustomReward{}, err
+	}
+	var payload struct {
+		Data []CustomReward `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(resp.Body), &payload); err != nil {
+		return CustomReward{}, fmt.Errorf("decode custom reward update: %w", err)
+	}
+	if len(payload.Data) == 0 {
+		return CustomReward{}, errors.New("empty custom reward update response")
+	}
+	return payload.Data[0], nil
+}
+
+// CreateEventSubSubscription creates a WebSocket-transport EventSub subscription for sessionID.
+func (c *Client) CreateEventSubSubscription(subType, version string, condition map[string]string, sessionID string) error {
+	body := map[string]any{
+		"type":      subType,
+		"version":   version,
+		"condition": condition,
+		"transport": map[string]string{
+			"method":     "websocket",
+			"session_id": sessionID,
+		},
+	}
+	_, err := c.helixRequest("POST", "/helix/eventsub/subscriptions", body)
+	return err
 }
 
 func checkHTTPTransport(resp HTTPResponse) error {

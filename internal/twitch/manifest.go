@@ -15,6 +15,9 @@ const (
 	ActionCreateClip    = PluginUUID + ".create-clip"
 	ActionStreamMarker  = PluginUUID + ".stream-marker"
 	ActionViewerCount   = PluginUUID + ".viewer-count"
+	ActionChannelReward = PluginUUID + ".channel-reward"
+
+	OptionsKeyRewards = "twitch.rewards"
 
 	SettingClientID     = "clientId"
 	SettingAccessToken  = "accessToken"
@@ -29,6 +32,7 @@ const (
 	SettingUserLogin   = "userLogin"
 	SettingDisplayName = "displayName"
 	SettingExpiresAt   = "expiresAt"
+	SettingScopes      = "scopes"
 
 	categoryTwitch  = "Twitch"
 	colorTwitch     = "#9146FF"
@@ -36,6 +40,8 @@ const (
 	colorActiveBg   = "#14532D"
 	colorShieldOn   = "#EF4444"
 	colorShieldBg   = "#5C1922"
+	colorPaused     = "#F59E0B"
+	colorPausedBg   = "#451A03"
 	colorInactive   = "#27272A"
 	colorErrorState = "#DC2626"
 )
@@ -90,6 +96,7 @@ type SettingField struct {
 	Placeholder string         `json:"placeholder,omitempty"`
 	Help        string         `json:"help,omitempty"`
 	Options     []SelectOption `json:"options,omitempty"`
+	OptionsKey  string         `json:"optionsKey,omitempty"`
 	Required    bool           `json:"required,omitempty"`
 }
 
@@ -134,6 +141,7 @@ func BuildManifest() Manifest {
 			AllowedHosts: []string{
 				"id.twitch.tv",
 				"api.twitch.tv",
+				"eventsub.wss.twitch.tv",
 			},
 		},
 		GlobalSettingsSchema: []SettingField{
@@ -474,6 +482,42 @@ func BuildManifest() Manifest {
 						Help:    "How often to refresh viewer count (minimum 10 seconds). Pressing the key refreshes immediately.",
 					},
 					channelField("Channel login to monitor. Leave blank for your own channel."),
+				},
+			},
+			{
+				UUID:         ActionChannelReward,
+				Name:         "Channel Point Reward",
+				Category:     categoryTwitch,
+				Tooltip:      "Pause, resume, enable, or disable a custom Channel Point reward with live EventSub updates",
+				DefaultTitle: "Reward",
+				DefaultColor: colorInactive,
+				DefaultImage: IconChannelReward(),
+				Controllers:  []string{"Keypad"},
+				SettingsSchema: []SettingField{
+					{
+						Key:        "rewardId",
+						Label:      "Channel Point Reward",
+						Type:       "select",
+						OptionsKey: OptionsKeyRewards,
+						Section:    "General",
+						Required:   true,
+						Help:       "Requires Twitch Affiliate/Partner status and the channel:manage:redemptions permission (sign out and back in once after upgrading).",
+					},
+					{
+						Key:     "action",
+						Label:   "Press Behavior",
+						Type:    "select",
+						Section: "General",
+						Default: "toggle_pause",
+						Options: []SelectOption{
+							{Label: "Toggle Pause / Resume", Value: "toggle_pause"},
+							{Label: "Pause Reward", Value: "pause"},
+							{Label: "Resume (Unpause) Reward", Value: "unpause"},
+							{Label: "Toggle Enable / Disable", Value: "toggle_enable"},
+							{Label: "Enable Reward", Value: "enable"},
+							{Label: "Disable Reward", Value: "disable"},
+						},
+					},
 				},
 			},
 		},

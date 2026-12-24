@@ -1,10 +1,12 @@
 package twitch
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,19 +49,115 @@ type Plugin struct {
 	chatCache   map[string]ChatSettings // broadcasterID -> latest ChatSettings
 	shieldCache map[string]bool         // broadcasterID -> latest shield active
 	streamCache map[string]StreamInfo   // broadcasterID -> latest StreamInfo
+
+	rewardCache      map[string]CustomReward // rewardID -> latest CustomReward
+	rewardsLoaded    bool
+	rewardsForbidden bool
+	scopesValidated  bool
+
+	esActiveConnID  string
+	esPendingConnID string
+	esConnected     bool
+	esSessionID     string
+	esKeepaliveSec  int
+	esLastMsgAt     int64
+	esBackoffSec    int
 }
 
 // NewPlugin constructs a Twitch Plugin bound to host.
 func NewPlugin(host Host) *Plugin {
 	p := &Plugin{
-		host:        host,
-		slots:       make(map[string]*slotState),
-		chatCache:   make(map[string]ChatSettings),
-		shieldCache: make(map[string]bool),
-		streamCache: make(map[string]StreamInfo),
+		host:           host,
+		slots:          make(map[string]*slotState),
+		chatCache:      make(map[string]ChatSettings),
+		shieldCache:    make(map[string]bool),
+		streamCache:    make(map[string]StreamInfo),
+		rewardCache:    make(map[string]CustomReward),
+		esKeepaliveSec: defaultEventSubKeepaliveSec,
 	}
 	p.client = NewClient(host, AuthState{ClientID: DefaultClientID}, p.persistAuth)
 	return p
+}
+
+// OnStart is invoked asynchronously after the Wasm module loads or is re-enabled.
+func (p *Plugin) OnStart() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.ensureAuthLoaded()
+	if !p.client.Auth().IsSignedIn() {
+		return nil
+	}
+	if !p.validateSession() {
+		return nil
+	}
+	if strings.TrimSpace(p.client.Auth().UserID) == "" {
+		if _, err := p.client.GetCurrentUser(); err != nil {
+			p.host.Log("Twitch startup profile lookup failed: " + err.Error())
+		}
+	}
+	p.startEventSub()
+	if p.isScopeMissing("channel:manage:redemptions") {
+		for _, slot := range p.slots {
+			if slot.actionUUID == ActionChannelReward {
+				p.renderSlotIdle(slot)
+			}
+		}
+	} else {
+		p.refreshRewards()
+	}
+	p.reconcilePollTimer()
+	return nil
+}
+
+func (p *Plugin) missingScopes() []string {
+	a := p.client.Auth()
+	if !a.IsSignedIn() {
+		return nil
+	}
+	if len(a.Scopes) == 0 && !p.scopesValidated {
+		return nil
+	}
+	return MissingScopes(a.Scopes)
+}
+
+func (p *Plugin) isScopeMissing(scope string) bool {
+	return slices.Contains(p.missingScopes(), scope)
+}
+
+func (p *Plugin) validateSession() bool {
+	_, err := p.client.ValidateToken()
+	if err != nil {
+		if errors.Is(err, ErrAuthExpired) {
+			p.handleSessionExpired()
+			return false
+		}
+		p.host.Log("Twitch token validation skipped (transient error): " + err.Error())
+		return true
+	}
+	p.scopesValidated = true
+	if missing := p.missingScopes(); len(missing) > 0 {
+		p.host.Log("Twitch re-authorization needed (missing scopes: " + strings.Join(missing, ", ") + ")")
+		p.persistConfigState("", false)
+	}
+	return true
+}
+
+func (p *Plugin) handleSessionExpired() {
+	p.stopDeviceAuth()
+	p.stopEventSub()
+	p.client.auth = AuthState{ClientID: p.client.EffectiveClientID()}
+	p.scopesValidated = false
+	clear(p.chatCache)
+	clear(p.shieldCache)
+	clear(p.streamCache)
+	p.clearRewards()
+	p.reconcilePollTimer()
+	for _, slot := range p.slots {
+		p.renderSlotIdle(slot)
+	}
+	p.persistConfigState("Session expired — click Sign In with Twitch", true)
+	p.host.Log("Twitch session expired; click Sign In with Twitch to re-authorize")
 }
 
 func (p *Plugin) ensureAuthLoaded() {
@@ -111,10 +209,37 @@ func authStateFromSettings(gs map[string]any) (AuthState, bool) {
 		UserLogin:    settingString(gs, SettingUserLogin),
 		DisplayName:  settingString(gs, SettingDisplayName),
 		ExpiresAt:    settingInt64(gs, SettingExpiresAt),
+		Scopes:       settingStringSlice(gs, SettingScopes),
 	}
 	hasAny := a.ClientID != "" || a.AccessToken != "" || a.RefreshToken != "" ||
-		a.UserID != "" || a.UserLogin != "" || a.DisplayName != "" || a.ExpiresAt > 0
+		a.UserID != "" || a.UserLogin != "" || a.DisplayName != "" || a.ExpiresAt > 0 || len(a.Scopes) > 0
 	return a, hasAny
+}
+
+func settingStringSlice(settings map[string]any, key string) []string {
+	if settings == nil {
+		return nil
+	}
+	raw, ok := settings[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch xs := raw.(type) {
+	case []string:
+		return slices.Clone(xs)
+	case []any:
+		out := make([]string, 0, len(xs))
+		for _, item := range xs {
+			if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		return strings.Fields(xs)
+	default:
+		return nil
+	}
 }
 
 func hasNonEmptySetting(v any) bool {
@@ -148,6 +273,7 @@ func (p *Plugin) persistConfigState(statusMsg string, clearSecrets bool) {
 		SettingUserLogin:   a.UserLogin,
 		SettingDisplayName: a.DisplayName,
 		SettingExpiresAt:   a.ExpiresAt,
+		SettingScopes:      slices.Clone(a.Scopes),
 	}
 
 	switch {
@@ -181,14 +307,21 @@ func (p *Plugin) persistConfigState(statusMsg string, clearSecrets bool) {
 		gs[SettingAuthConnect] = map[string]any{"label": "Cancel Sign-In", "disabled": false}
 		gs[SettingAuthSignOut] = map[string]any{"label": "Sign Out", "disabled": true}
 	case a.IsSignedIn():
+		missing := p.missingScopes()
 		status := statusMsg
-		if status == "" {
+		btnLabel := "Verify Connection"
+		if len(missing) > 0 {
+			if status == "" {
+				status = fmt.Sprintf("%s — Re-authorization needed (missing: %s)", formatConnectedStatus(a), strings.Join(missing, ", "))
+			}
+			btnLabel = "Re-Authorize with Twitch"
+		} else if status == "" {
 			status = formatConnectedStatus(a)
 		}
 		gs[SettingAuthStatus] = status
 		gs[SettingDeviceCode] = ""
 		gs[SettingVerifyURL] = ""
-		gs[SettingAuthConnect] = map[string]any{"label": "Verify Connection", "disabled": false}
+		gs[SettingAuthConnect] = map[string]any{"label": btnLabel, "disabled": false}
 		gs[SettingAuthSignOut] = map[string]any{"label": "Sign Out", "disabled": false}
 	default:
 		status := statusMsg
@@ -239,10 +372,13 @@ func (p *Plugin) HandleGlobalSettings(settings map[string]any) error {
 	case accessToken == "":
 		wasActive := prev.IsSignedIn() || p.pendingAuth != nil || prev.UserID != ""
 		p.stopDeviceAuth()
+		p.stopEventSub()
 		p.client.auth = AuthState{ClientID: clientID}
+		p.scopesValidated = false
 		clear(p.chatCache)
 		clear(p.shieldCache)
 		clear(p.streamCache)
+		p.clearRewards()
 		p.reconcilePollTimer()
 		if wasActive {
 			for _, slot := range p.slots {
@@ -253,17 +389,27 @@ func (p *Plugin) HandleGlobalSettings(settings map[string]any) error {
 
 	case accessToken != prev.AccessToken:
 		p.stopDeviceAuth()
+		p.stopEventSub()
 		p.client.auth = AuthState{
 			ClientID:     clientID,
 			AccessToken:  accessToken,
 			RefreshToken: refreshToken,
 		}
+		p.scopesValidated = false
 		clear(p.chatCache)
 		clear(p.shieldCache)
 		clear(p.streamCache)
+		p.clearRewards()
+		if !p.validateSession() {
+			return nil
+		}
 		if _, err := p.client.GetCurrentUser(); err != nil {
 			p.host.Log("Twitch token updated, but profile lookup failed: " + err.Error())
 			p.persistConfigState("Connected (profile lookup failed)", false)
+		}
+		p.startEventSub()
+		if !p.isScopeMissing("channel:manage:redemptions") {
+			p.refreshRewards()
 		}
 		p.reconcilePollTimer()
 		p.pollLiveStatus()
@@ -305,16 +451,33 @@ func (p *Plugin) handleConfigConnect() error {
 	if p.pendingAuth != nil {
 		p.stopDeviceAuth()
 		p.host.Log("Twitch Device Auth canceled by user")
-		p.persistConfigState("Sign-in canceled", false)
+		if p.client.Auth().IsSignedIn() {
+			p.persistConfigState("", false)
+		} else {
+			p.persistConfigState("Sign-in canceled", false)
+		}
 		return nil
 	}
 
-	if p.client.Auth().IsSignedIn() {
+	if p.client.Auth().IsSignedIn() && len(p.missingScopes()) == 0 {
+		if !p.validateSession() {
+			return ErrAuthExpired
+		}
+		if len(p.missingScopes()) > 0 {
+			return nil
+		}
 		u, err := p.client.GetCurrentUser()
 		if err != nil {
+			if errors.Is(err, ErrAuthExpired) {
+				p.handleSessionExpired()
+				return err
+			}
 			p.host.Log("Twitch connection verification failed: " + err.Error())
 			p.persistConfigState("Verification failed: "+err.Error(), false)
 			return err
+		}
+		if !p.rewardsLoaded && !p.rewardsForbidden && !p.isScopeMissing("channel:manage:redemptions") {
+			p.refreshRewards()
 		}
 		p.host.Log(fmt.Sprintf("Twitch connected as %s (@%s)", u.DisplayName, u.Login))
 		return nil
@@ -356,10 +519,13 @@ func (p *Plugin) handleConfigConnect() error {
 
 func (p *Plugin) handleConfigSignOut() error {
 	p.stopDeviceAuth()
+	p.stopEventSub()
 	p.client.RevokeToken()
+	p.scopesValidated = false
 	clear(p.chatCache)
 	clear(p.shieldCache)
 	clear(p.streamCache)
+	p.clearRewards()
 	p.reconcilePollTimer()
 	for _, slot := range p.slots {
 		p.renderSlotIdle(slot)
@@ -418,6 +584,13 @@ func (p *Plugin) OnTimer(tev TimerEvent) error {
 		p.pollDeviceAuth()
 	case timerPoll:
 		p.pollLiveStatus()
+	case timerEventSubReconnect:
+		_ = p.host.SetTimer(timerEventSubReconnect, "", 0)
+		if p.client.Auth().IsSignedIn() && !p.esConnected {
+			p.startEventSub()
+		}
+	case timerEventSubWatchdog:
+		p.checkEventSubWatchdog()
 	default:
 		_ = p.host.SetTimer(tev.TimerID, tev.Context, 0)
 	}
@@ -450,6 +623,8 @@ func (p *Plugin) handleKeyDown(slot *slotState) {
 		p.handleStreamMarkerPress(slot)
 	case ActionViewerCount:
 		p.handleViewerCountPress(slot)
+	case ActionChannelReward:
+		p.handleChannelRewardPress(slot)
 	}
 }
 
@@ -496,7 +671,9 @@ func (p *Plugin) pollDeviceAuth() {
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
 		ExpiresAt:    expiresAt,
+		Scopes:       slices.Clone(tok.Scope),
 	}
+	p.scopesValidated = len(tok.Scope) > 0
 
 	u, err := p.client.GetCurrentUser()
 	if err != nil {
@@ -506,6 +683,12 @@ func (p *Plugin) pollDeviceAuth() {
 		p.host.Log(fmt.Sprintf("Twitch signed in as %s (@%s)", u.DisplayName, u.Login))
 	}
 
+	p.stopEventSub()
+	p.clearRewards()
+	p.startEventSub()
+	if !p.isScopeMissing("channel:manage:redemptions") {
+		p.refreshRewards()
+	}
 	p.reconcilePollTimer()
 	for _, slot := range p.slots {
 		p.renderSlotIdle(slot)
@@ -792,6 +975,188 @@ func (p *Plugin) handleViewerCountPress(slot *slotState) {
 	p.renderViewerSlot(slot, info, "ok")
 }
 
+func (p *Plugin) clearRewards() {
+	clear(p.rewardCache)
+	p.rewardsLoaded = false
+	p.rewardsForbidden = false
+	_ = p.host.SetDynamicOptions(OptionsKeyRewards, []SelectOption{})
+}
+
+func (p *Plugin) refreshRewards() {
+	if !p.client.Auth().IsSignedIn() || p.rewardsForbidden {
+		return
+	}
+	rewards, err := p.client.GetCustomRewards()
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status == 403 {
+			if !p.rewardsForbidden {
+				p.host.Log("Channel Point rewards unavailable (403): sign out and back in once to grant channel:manage:redemptions (requires Twitch Affiliate/Partner).")
+			}
+			p.rewardsForbidden = true
+			for _, slot := range p.slots {
+				if slot.actionUUID == ActionChannelReward {
+					p.renderSlotIdle(slot)
+				}
+			}
+			return
+		}
+		p.host.Log("Failed loading Channel Point rewards: " + err.Error())
+		return
+	}
+
+	clear(p.rewardCache)
+	for _, r := range rewards {
+		if r.ID != "" {
+			p.rewardCache[r.ID] = r
+		}
+	}
+	p.rewardsLoaded = true
+	p.publishRewardOptions()
+	for _, slot := range p.slots {
+		if slot.actionUUID == ActionChannelReward {
+			p.renderSlotIdle(slot)
+		}
+	}
+}
+
+func (p *Plugin) publishRewardOptions() {
+	rewards := make([]CustomReward, 0, len(p.rewardCache))
+	for _, r := range p.rewardCache {
+		rewards = append(rewards, r)
+	}
+	slices.SortFunc(rewards, func(a, b CustomReward) int {
+		if c := cmp.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	opts := make([]SelectOption, 0, len(rewards))
+	for _, r := range rewards {
+		label := fmt.Sprintf("%s (%d pts)", r.Title, r.Cost)
+		opts = append(opts, SelectOption{Label: label, Value: r.ID})
+	}
+	if err := p.host.SetDynamicOptions(OptionsKeyRewards, opts); err != nil {
+		p.host.Log("Failed publishing reward options: " + err.Error())
+	}
+}
+
+func (p *Plugin) handleChannelRewardPress(slot *slotState) {
+	rewardID := settingString(slot.settings, "rewardId")
+	if rewardID == "" {
+		p.reportSlotError(slot, "Pick Reward", errors.New("select a Channel Point reward in the inspector"))
+		return
+	}
+
+	cur, ok := p.rewardCache[rewardID]
+	if !ok {
+		p.refreshRewards()
+		cur, ok = p.rewardCache[rewardID]
+		if !ok {
+			if p.rewardsForbidden || p.isScopeMissing("channel:manage:redemptions") {
+				p.host.UpdateVisual(slot.ctxID, VisualPatch{
+					Subtitle:        new("Re-Auth"),
+					Color:           new(colorErrorState),
+					BackgroundColor: new(""),
+					Flash:           "alert",
+				})
+				return
+			}
+			p.reportSlotError(slot, "Not Found", errors.New("reward not found"))
+			return
+		}
+	}
+
+	var patch CustomRewardPatch
+	action := strings.ToLower(settingString(slot.settings, "action"))
+	switch action {
+	case "pause":
+		patch.IsPaused = new(true)
+	case "unpause":
+		patch.IsPaused = new(false)
+	case "enable":
+		patch.IsEnabled = new(true)
+	case "disable":
+		patch.IsEnabled = new(false)
+	case "toggle_enable":
+		patch.IsEnabled = new(!cur.IsEnabled)
+	default: // "toggle_pause"
+		patch.IsPaused = new(!cur.IsPaused)
+	}
+
+	updated, err := p.client.UpdateCustomReward(rewardID, patch)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status == 403 {
+			p.rewardsForbidden = true
+			p.host.Log("Channel Point reward update forbidden (403): re-authorize under Settings -> Twitch to grant channel:manage:redemptions (requires Twitch Affiliate/Partner).")
+			p.host.UpdateVisual(slot.ctxID, VisualPatch{
+				Subtitle:        new("Re-Auth"),
+				Color:           new(colorErrorState),
+				BackgroundColor: new(""),
+				Flash:           "alert",
+			})
+			return
+		}
+		p.reportSlotError(slot, "Update Failed", err)
+		return
+	}
+
+	p.rewardCache[updated.ID] = updated
+	p.publishRewardOptions()
+	p.renderRewardSlotsForID(updated.ID, slot.ctxID)
+}
+
+func (p *Plugin) renderRewardSlotsForID(rewardID, flashCtxID string) {
+	r, exists := p.rewardCache[rewardID]
+	for _, slot := range p.slots {
+		if slot.actionUUID != ActionChannelReward || settingString(slot.settings, "rewardId") != rewardID {
+			continue
+		}
+		if !exists {
+			p.host.UpdateVisual(slot.ctxID, VisualPatch{
+				Subtitle:        new("Removed"),
+				Color:           new(colorInactive),
+				BackgroundColor: new(""),
+				State:           new(0),
+			})
+			continue
+		}
+		flash := ""
+		if slot.ctxID == flashCtxID {
+			flash = "ok"
+		}
+		p.renderRewardSlot(slot, r, flash)
+	}
+}
+
+func (p *Plugin) renderRewardSlot(slot *slotState, r CustomReward, flash string) {
+	sub := "Active"
+	col := colorActive
+	bgCol := colorActiveBg
+	st := 1
+	switch {
+	case !r.IsEnabled:
+		sub = "Disabled"
+		col = colorInactive
+		bgCol = ""
+		st = 0
+	case r.IsPaused:
+		sub = "Paused"
+		col = colorPaused
+		bgCol = colorPausedBg
+		st = 0
+	}
+	p.host.UpdateVisual(slot.ctxID, VisualPatch{
+		Subtitle:        new(sub),
+		Color:           new(col),
+		BackgroundColor: new(bgCol),
+		State:           new(st),
+		Flash:           flash,
+	})
+}
+
 func (p *Plugin) pollLiveStatus() {
 	if !p.client.Auth().IsSignedIn() {
 		p.reconcilePollTimer()
@@ -801,6 +1166,7 @@ func (p *Plugin) pollLiveStatus() {
 	streamChannels := make(map[string]struct{})
 	chatChannels := make(map[string]struct{})
 	shieldChannels := make(map[string]struct{})
+	hasRewardSlots := false
 
 	for _, slot := range p.slots {
 		ch := strings.ToLower(strings.TrimPrefix(settingString(slot.settings, "channel"), "@"))
@@ -811,6 +1177,8 @@ func (p *Plugin) pollLiveStatus() {
 			chatChannels[ch] = struct{}{}
 		case ActionShieldMode:
 			shieldChannels[ch] = struct{}{}
+		case ActionChannelReward:
+			hasRewardSlots = true
 		}
 	}
 
@@ -844,10 +1212,16 @@ func (p *Plugin) pollLiveStatus() {
 		p.renderChatModeSlotsForChannel(bid, cs, "")
 	}
 
+	ownID := p.client.Auth().UserID
 	for ch := range shieldChannels {
 		bid, err := p.client.ResolveBroadcasterID(ch)
 		if err != nil {
 			continue
+		}
+		if p.esConnected && ownID != "" && bid == ownID {
+			if _, cached := p.shieldCache[bid]; cached {
+				continue
+			}
 		}
 		active, err := p.client.GetShieldMode(bid)
 		if err != nil {
@@ -855,6 +1229,10 @@ func (p *Plugin) pollLiveStatus() {
 		}
 		p.shieldCache[bid] = active
 		p.renderShieldSlotsForChannel(bid, active, "")
+	}
+
+	if hasRewardSlots && !p.rewardsForbidden && !p.isScopeMissing("channel:manage:redemptions") && (!p.rewardsLoaded || !p.esConnected) {
+		p.refreshRewards()
 	}
 }
 
@@ -877,7 +1255,7 @@ func (p *Plugin) reconcilePollTimer() {
 			if sec < minSec {
 				minSec = sec
 			}
-		case ActionEmoteChat, ActionFollowersChat, ActionSubChat, ActionSlowChat, ActionShieldMode:
+		case ActionEmoteChat, ActionFollowersChat, ActionSubChat, ActionSlowChat, ActionShieldMode, ActionChannelReward:
 			needPoll = true
 		}
 	}
@@ -942,6 +1320,45 @@ func (p *Plugin) renderSlotIdle(slot *slotState) {
 		p.host.UpdateVisual(slot.ctxID, VisualPatch{
 			Subtitle:        new("Off"),
 			Color:           new(colorInactive),
+			BackgroundColor: new(""),
+			State:           new(0),
+		})
+	case ActionChannelReward:
+		if !p.client.Auth().IsSignedIn() {
+			p.host.UpdateVisual(slot.ctxID, VisualPatch{
+				Subtitle:        new("Sign In"),
+				Color:           new(colorInactive),
+				BackgroundColor: new(""),
+				State:           new(0),
+			})
+			return
+		}
+		rewardID := settingString(slot.settings, "rewardId")
+		if rewardID == "" {
+			p.host.UpdateVisual(slot.ctxID, VisualPatch{
+				Subtitle:        new("Pick Reward"),
+				Color:           new(colorInactive),
+				BackgroundColor: new(""),
+				State:           new(0),
+			})
+			return
+		}
+		if r, ok := p.rewardCache[rewardID]; ok {
+			p.renderRewardSlot(slot, r, "")
+			return
+		}
+		if p.rewardsForbidden || p.isScopeMissing("channel:manage:redemptions") {
+			p.host.UpdateVisual(slot.ctxID, VisualPatch{
+				Subtitle:        new("Re-Auth"),
+				Color:           new(colorErrorState),
+				BackgroundColor: new(""),
+				State:           new(0),
+			})
+			return
+		}
+		p.host.UpdateVisual(slot.ctxID, VisualPatch{
+			Subtitle:        new("..."),
+			Color:           new(colorTwitch),
 			BackgroundColor: new(""),
 			State:           new(0),
 		})
@@ -1084,6 +1501,16 @@ func (p *Plugin) slotMatchesBroadcaster(slot *slotState, broadcasterID string) b
 }
 
 func (p *Plugin) reportSlotError(slot *slotState, fallbackSub string, err error) {
+	if errors.Is(err, ErrAuthExpired) {
+		p.handleSessionExpired()
+		p.host.UpdateVisual(slot.ctxID, VisualPatch{
+			Subtitle:        new("Sign In"),
+			Color:           new(colorErrorState),
+			BackgroundColor: new(""),
+			Flash:           "alert",
+		})
+		return
+	}
 	sub := fallbackSub
 	if errors.Is(err, ErrNotAuthenticated) {
 		sub = "Sign In (Settings)"

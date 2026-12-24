@@ -17,6 +17,10 @@ type fakeHost struct {
 	timers         map[string]uint32
 	logs           []string
 	requests       []HTTPRequest
+	wsConnects     []WSConnectRequest
+	wsSent         []string
+	wsClosed       []string
+	dynamicOptions map[string][]SelectOption
 	handler        func(req HTTPRequest) HTTPResponse
 }
 
@@ -26,6 +30,7 @@ func newFakeHost() *fakeHost {
 		globalSettings: make(map[string]any),
 		visuals:        make(map[string][]VisualPatch),
 		timers:         make(map[string]uint32),
+		dynamicOptions: make(map[string][]SelectOption),
 	}
 }
 
@@ -76,6 +81,28 @@ func (f *fakeHost) SetTimer(timerID, _ string, intervalMs uint32) error {
 	return nil
 }
 
+func (f *fakeHost) WSConnect(req WSConnectRequest) error {
+	f.wsConnects = append(f.wsConnects, req)
+	return nil
+}
+
+func (f *fakeHost) WSSend(connID, msg string) error {
+	f.wsSent = append(f.wsSent, connID+":"+msg)
+	return nil
+}
+
+func (f *fakeHost) WSClose(connID string) error {
+	f.wsClosed = append(f.wsClosed, connID)
+	return nil
+}
+
+func (f *fakeHost) SetDynamicOptions(key string, opts []SelectOption) error {
+	cp := make([]SelectOption, len(opts))
+	copy(cp, opts)
+	f.dynamicOptions[key] = cp
+	return nil
+}
+
 func (f *fakeHost) Now() time.Time {
 	return f.now
 }
@@ -98,7 +125,19 @@ func seedSignedInHost(host *fakeHost) {
 		SettingUserID:       "1001",
 		SettingUserLogin:    "streamer",
 		SettingDisplayName:  "Streamer",
+		SettingScopes:       strings.Fields(requiredScopes),
 	}
+}
+
+func validateAllScopesResponse() HTTPResponse {
+	b, _ := json.Marshal(ValidateResponse{
+		ClientID:  "test-client-id",
+		Login:     "streamer",
+		UserID:    "1001",
+		ExpiresIn: 3600,
+		Scopes:    strings.Fields(requiredScopes),
+	})
+	return HTTPResponse{Status: 200, Body: string(b)}
 }
 
 func TestBuildManifest(t *testing.T) {
@@ -106,8 +145,14 @@ func TestBuildManifest(t *testing.T) {
 	if m.UUID != PluginUUID {
 		t.Fatalf("unexpected manifest UUID: %q", m.UUID)
 	}
-	if len(m.Permissions.AllowedHosts) != 2 {
-		t.Fatalf("expected 2 allowed hosts, got %v", m.Permissions.AllowedHosts)
+	if len(m.Permissions.AllowedHosts) != 3 {
+		t.Fatalf("expected 3 allowed hosts, got %v", m.Permissions.AllowedHosts)
+	}
+	wantHosts := []string{"id.twitch.tv", "api.twitch.tv", "eventsub.wss.twitch.tv"}
+	for i, h := range wantHosts {
+		if m.Permissions.AllowedHosts[i] != h {
+			t.Fatalf("allowedHosts[%d] = %q, want %q", i, m.Permissions.AllowedHosts[i], h)
+		}
 	}
 	assertValidSVGDataURI(t, "manifest.icon", m.Icon)
 	assertValidSVGDataURI(t, "manifest.categoryIcon", m.CategoryIcon)
@@ -142,9 +187,10 @@ func TestBuildManifest(t *testing.T) {
 		t.Fatalf("missing globalSettingsSchema fields: %v", wantGlobalTypes)
 	}
 
-	if len(m.Actions) != 12 {
-		t.Fatalf("expected 12 actions, got %d", len(m.Actions))
+	if len(m.Actions) != 13 {
+		t.Fatalf("expected 13 actions, got %d", len(m.Actions))
 	}
+	var sawRewardAction bool
 	seen := make(map[string]struct{}, len(m.Actions))
 	for _, a := range m.Actions {
 		if a.UUID == "" || a.Name == "" {
@@ -158,6 +204,15 @@ func TestBuildManifest(t *testing.T) {
 		}
 		seen[a.UUID] = struct{}{}
 		assertValidSVGDataURI(t, a.UUID, a.DefaultImage)
+		if a.UUID == ActionChannelReward {
+			sawRewardAction = true
+			if len(a.SettingsSchema) == 0 || a.SettingsSchema[0].OptionsKey != OptionsKeyRewards {
+				t.Fatalf("expected ActionChannelReward rewardId field to use optionsKey %q, got %+v", OptionsKeyRewards, a.SettingsSchema)
+			}
+		}
+	}
+	if !sawRewardAction {
+		t.Fatalf("expected ActionChannelReward in manifest actions")
 	}
 }
 
@@ -795,5 +850,469 @@ func TestDefaultClientIDNotPersistedAndCustomClientIDMasked(t *testing.T) {
 	}
 	if p.client.EffectiveClientID() != DefaultClientID {
 		t.Fatalf("EffectiveClientID() = %q, want %q", p.client.EffectiveClientID(), DefaultClientID)
+	}
+}
+
+func TestOnStartConnectsEventSubAndPublishesRewards(t *testing.T) {
+	host := newFakeHost()
+	seedSignedInHost(host)
+	host.handler = func(req HTTPRequest) HTTPResponse {
+		if req.Method == "GET" && strings.Contains(req.URL, "/oauth2/validate") {
+			return validateAllScopesResponse()
+		}
+		if req.Method == "GET" && strings.Contains(req.URL, "/helix/channel_points/custom_rewards") {
+			return HTTPResponse{
+				Status: 200,
+				Body: `{"data":[
+					{"id":"r2","title":"Stretch","cost":500,"is_enabled":true,"is_paused":false},
+					{"id":"r1","title":"Hydrate","cost":100,"is_enabled":true,"is_paused":true}
+				]}`,
+			}
+		}
+		return HTTPResponse{Status: 404, Body: `{}`}
+	}
+
+	p := NewPlugin(host)
+	if err := p.OnStart(); err != nil {
+		t.Fatalf("OnStart() error = %v", err)
+	}
+
+	if len(host.wsConnects) != 1 || host.wsConnects[0].URL != eventSubURL || host.wsConnects[0].ConnID != eventSubConnA {
+		t.Fatalf("unexpected WSConnect calls: %+v", host.wsConnects)
+	}
+
+	opts := host.dynamicOptions[OptionsKeyRewards]
+	if len(opts) != 2 {
+		t.Fatalf("expected 2 dynamic reward options, got %+v", opts)
+	}
+	if opts[0].Label != "Hydrate (100 pts)" || opts[0].Value != "r1" {
+		t.Fatalf("unexpected first reward option: %+v", opts[0])
+	}
+	if opts[1].Label != "Stretch (500 pts)" || opts[1].Value != "r2" {
+		t.Fatalf("unexpected second reward option: %+v", opts[1])
+	}
+}
+
+func TestEventSubLifecycleNotificationsReconnectAndWatchdog(t *testing.T) {
+	host := newFakeHost()
+	seedSignedInHost(host)
+
+	var subscribed []string
+	host.handler = func(req HTTPRequest) HTTPResponse {
+		switch {
+		case req.Method == "GET" && strings.Contains(req.URL, "/oauth2/validate"):
+			return validateAllScopesResponse()
+		case req.Method == "GET" && strings.Contains(req.URL, "/helix/channel_points/custom_rewards"):
+			return HTTPResponse{Status: 200, Body: `{"data":[]}`}
+		case req.Method == "POST" && strings.Contains(req.URL, "/helix/eventsub/subscriptions"):
+			var body struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal([]byte(req.Body), &body)
+			subscribed = append(subscribed, body.Type)
+			return HTTPResponse{Status: 202, Body: `{"data":[{"status":"enabled"}]}`}
+		case req.Method == "GET" && strings.Contains(req.URL, "/helix/streams"):
+			return HTTPResponse{Status: 200, Body: `{"data":[{"viewer_count":42,"title":"Live!","game_name":"Coding"}]}`}
+		default:
+			return HTTPResponse{Status: 404, Body: `{}`}
+		}
+	}
+
+	p := NewPlugin(host)
+	_ = p.OnStart()
+	_ = p.HandleEvent(ActionEvent{Type: "willAppear", Context: "shield-1", ActionUUID: ActionShieldMode})
+	_ = p.HandleEvent(ActionEvent{Type: "willAppear", Context: "viewers-1", ActionUUID: ActionViewerCount})
+	_ = p.HandleEvent(ActionEvent{
+		Type:       "willAppear",
+		Context:    "reward-1",
+		ActionUUID: ActionChannelReward,
+		Settings:   map[string]any{"rewardId": "r-es", "action": "toggle_pause"},
+	})
+
+	// Welcome triggers subscriptions and watchdog timer.
+	welcome := `{"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"sess-1","keepalive_timeout_seconds":30}}}`
+	if err := p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: welcome}); err != nil {
+		t.Fatalf("OnWSEvent(welcome) error = %v", err)
+	}
+	if len(subscribed) != 8 {
+		t.Fatalf("expected 8 EventSub subscriptions, got %d: %v", len(subscribed), subscribed)
+	}
+	if host.timers[timerEventSubWatchdog] != 30000 {
+		t.Fatalf("expected watchdog timer 30000ms, got %d", host.timers[timerEventSubWatchdog])
+	}
+
+	// Shield Mode begin/end notifications update tile immediately.
+	shieldBegin := `{"metadata":{"message_type":"notification","subscription_type":"channel.shield_mode.begin"},"payload":{"event":{"broadcaster_user_id":"1001"}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: shieldBegin})
+	if v := host.lastVisual(t, "shield-1"); v.Subtitle == nil || *v.Subtitle != "ACTIVE" {
+		t.Fatalf("expected shield ACTIVE, got %+v", v)
+	}
+	shieldEnd := `{"metadata":{"message_type":"notification","subscription_type":"channel.shield_mode.end"},"payload":{"event":{"broadcaster_user_id":"1001"}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: shieldEnd})
+	if v := host.lastVisual(t, "shield-1"); v.Subtitle == nil || *v.Subtitle != "Off" {
+		t.Fatalf("expected shield Off, got %+v", v)
+	}
+
+	// Stream online/offline + channel.update.
+	online := `{"metadata":{"message_type":"notification","subscription_type":"stream.online"},"payload":{"event":{"broadcaster_user_id":"1001"}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: online})
+	if v := host.lastVisual(t, "viewers-1"); v.Subtitle == nil || *v.Subtitle != "42" {
+		t.Fatalf("expected viewer count 42 after stream.online, got %+v", v)
+	}
+	chUpdate := `{"metadata":{"message_type":"notification","subscription_type":"channel.update"},"payload":{"event":{"broadcaster_user_id":"1001","title":"New Title","category_name":"Rust"}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: chUpdate})
+	if got := p.streamCache["1001"]; got.Title != "New Title" || got.GameName != "Rust" {
+		t.Fatalf("expected stream cache updated from channel.update, got %+v", got)
+	}
+	offline := `{"metadata":{"message_type":"notification","subscription_type":"stream.offline"},"payload":{"event":{"broadcaster_user_id":"1001"}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: offline})
+	if v := host.lastVisual(t, "viewers-1"); v.Subtitle == nil || *v.Subtitle != "Offline" {
+		t.Fatalf("expected Offline after stream.offline, got %+v", v)
+	}
+
+	// Reward add / update / remove notifications keep options and slots in sync.
+	rewardAdd := `{"metadata":{"message_type":"notification","subscription_type":"channel.channel_points_custom_reward.add"},"payload":{"event":{"id":"r-es","title":"Drink","cost":250,"is_enabled":true,"is_paused":false}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: rewardAdd})
+	if v := host.lastVisual(t, "reward-1"); v.Subtitle == nil || *v.Subtitle != "Active" {
+		t.Fatalf("expected reward Active after add, got %+v", v)
+	}
+	if len(host.dynamicOptions[OptionsKeyRewards]) != 1 {
+		t.Fatalf("expected 1 reward option after add, got %+v", host.dynamicOptions[OptionsKeyRewards])
+	}
+	rewardUpd := `{"metadata":{"message_type":"notification","subscription_type":"channel.channel_points_custom_reward.update"},"payload":{"event":{"id":"r-es","title":"Drink","cost":250,"is_enabled":true,"is_paused":true}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: rewardUpd})
+	if v := host.lastVisual(t, "reward-1"); v.Subtitle == nil || *v.Subtitle != "Paused" {
+		t.Fatalf("expected reward Paused after update, got %+v", v)
+	}
+	rewardRem := `{"metadata":{"message_type":"notification","subscription_type":"channel.channel_points_custom_reward.remove"},"payload":{"event":{"id":"r-es"}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: rewardRem})
+	if v := host.lastVisual(t, "reward-1"); v.Subtitle == nil || *v.Subtitle != "Removed" {
+		t.Fatalf("expected reward Removed after remove, got %+v", v)
+	}
+	if len(host.dynamicOptions[OptionsKeyRewards]) != 0 {
+		t.Fatalf("expected 0 reward options after remove, got %+v", host.dynamicOptions[OptionsKeyRewards])
+	}
+
+	// Zero-downtime session_reconnect handoff swaps connA -> connB without re-subscribing.
+	subsBefore := len(subscribed)
+	reconn := `{"metadata":{"message_type":"session_reconnect"},"payload":{"session":{"id":"sess-1","reconnect_url":"wss://eventsub.wss.twitch.tv/ws?token=abc"}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: reconn})
+	if len(host.wsConnects) != 2 || host.wsConnects[1].ConnID != eventSubConnB {
+		t.Fatalf("expected pending connect on %s, got %+v", eventSubConnB, host.wsConnects)
+	}
+	welcomeB := `{"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"sess-2","keepalive_timeout_seconds":30}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnB, Event: "message", Data: welcomeB})
+	if len(subscribed) != subsBefore {
+		t.Fatalf("expected no re-subscriptions on reconnect handoff, got %d vs %d", len(subscribed), subsBefore)
+	}
+	if len(host.wsClosed) == 0 || host.wsClosed[len(host.wsClosed)-1] != eventSubConnA {
+		t.Fatalf("expected old conn %s closed after handoff, got %v", eventSubConnA, host.wsClosed)
+	}
+
+	// Drop on active connB schedules exponential backoff reconnect.
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnB, Event: "closed", Error: "network drop"})
+	if host.timers[timerEventSubReconnect] != 5000 {
+		t.Fatalf("expected initial reconnect backoff 5000ms, got %d", host.timers[timerEventSubReconnect])
+	}
+	_ = p.OnTimer(TimerEvent{TimerID: timerEventSubReconnect})
+	if len(host.wsConnects) != 3 {
+		t.Fatalf("expected reconnect dial on timer, got %+v", host.wsConnects)
+	}
+
+	// Keepalive watchdog forces reconnect after keepalive + grace elapsed.
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnB, Event: "message", Data: welcomeB})
+	host.now = host.now.Add(50 * time.Second)
+	connectsBefore := len(host.wsConnects)
+	_ = p.OnTimer(TimerEvent{TimerID: timerEventSubWatchdog})
+	if len(host.wsConnects) != connectsBefore+1 {
+		t.Fatalf("expected watchdog to trigger reconnect, connects=%d want=%d", len(host.wsConnects), connectsBefore+1)
+	}
+}
+
+func TestChannelRewardPressActionsForbiddenAndSignOut(t *testing.T) {
+	host := newFakeHost()
+	seedSignedInHost(host)
+
+	reward := CustomReward{ID: "r1", Title: "Hydrate", Cost: 100, IsEnabled: true, IsPaused: false}
+	forceForbidden := false
+
+	host.handler = func(req HTTPRequest) HTTPResponse {
+		switch {
+		case req.Method == "GET" && strings.Contains(req.URL, "/oauth2/validate"):
+			return validateAllScopesResponse()
+		case req.Method == "GET" && strings.Contains(req.URL, "/helix/channel_points/custom_rewards"):
+			if forceForbidden {
+				return HTTPResponse{Status: 403, Body: `{"message":"missing scope"}`}
+			}
+			b, _ := json.Marshal(map[string]any{"data": []CustomReward{reward}})
+			return HTTPResponse{Status: 200, Body: string(b)}
+		case req.Method == "PATCH" && strings.Contains(req.URL, "/helix/channel_points/custom_rewards"):
+			if forceForbidden {
+				return HTTPResponse{Status: 403, Body: `{"message":"missing scope"}`}
+			}
+			var patch CustomRewardPatch
+			_ = json.Unmarshal([]byte(req.Body), &patch)
+			if patch.IsPaused != nil {
+				reward.IsPaused = *patch.IsPaused
+			}
+			if patch.IsEnabled != nil {
+				reward.IsEnabled = *patch.IsEnabled
+			}
+			b, _ := json.Marshal(map[string]any{"data": []CustomReward{reward}})
+			return HTTPResponse{Status: 200, Body: string(b)}
+		case req.Method == "POST" && strings.Contains(req.URL, "/oauth2/revoke"):
+			return HTTPResponse{Status: 200}
+		default:
+			return HTTPResponse{Status: 404, Body: `{}`}
+		}
+	}
+
+	p := NewPlugin(host)
+	_ = p.OnStart()
+
+	cases := []struct {
+		action string
+		want   string
+	}{
+		{"toggle_pause", "Paused"},
+		{"toggle_pause", "Active"},
+		{"pause", "Paused"},
+		{"unpause", "Active"},
+		{"toggle_enable", "Disabled"},
+		{"toggle_enable", "Active"},
+		{"disable", "Disabled"},
+		{"enable", "Active"},
+	}
+	for _, tc := range cases {
+		_ = p.HandleEvent(ActionEvent{
+			Type:       "keyDown",
+			Context:    "rw-1",
+			ActionUUID: ActionChannelReward,
+			Settings:   map[string]any{"rewardId": "r1", "action": tc.action},
+		})
+		if v := host.lastVisual(t, "rw-1"); v.Subtitle == nil || *v.Subtitle != tc.want {
+			t.Fatalf("action=%s: subtitle=%v, want %q", tc.action, v.Subtitle, tc.want)
+		}
+	}
+
+	// 403 surfaces "Re-Auth" and stops hammering the endpoint.
+	forceForbidden = true
+	_ = p.HandleEvent(ActionEvent{
+		Type:       "keyDown",
+		Context:    "rw-1",
+		ActionUUID: ActionChannelReward,
+		Settings:   map[string]any{"rewardId": "r1", "action": "pause"},
+	})
+	if v := host.lastVisual(t, "rw-1"); v.Subtitle == nil || *v.Subtitle != "Re-Auth" {
+		t.Fatalf("expected Re-Auth subtitle on 403, got %+v", v)
+	}
+
+	// Sign-out closes EventSub and clears cached dynamic options.
+	if err := p.HandleConfigAction(ConfigActionEvent{Action: SettingAuthSignOut}); err != nil {
+		t.Fatalf("HandleConfigAction(signOut) error = %v", err)
+	}
+	if len(host.dynamicOptions[OptionsKeyRewards]) != 0 {
+		t.Fatalf("expected rewards dynamic options cleared on sign-out, got %+v", host.dynamicOptions[OptionsKeyRewards])
+	}
+	if len(host.wsClosed) == 0 {
+		t.Fatalf("expected EventSub WebSocket closed on sign-out")
+	}
+}
+
+func TestValidateTokenDetectsMissingScopeAndReAuthorizes(t *testing.T) {
+	host := newFakeHost()
+	// Simulate an upgraded v0.1.x session with no persisted scopes.
+	host.globalSettings = map[string]any{
+		SettingClientID:     "test-client-id",
+		SettingAccessToken:  "tok-old",
+		SettingRefreshToken: "ref-old",
+		SettingExpiresAt:    float64(host.now.Unix() + 3600),
+		SettingUserID:       "1001",
+		SettingUserLogin:    "streamer",
+		SettingDisplayName:  "Streamer",
+	}
+
+	oldScopes := []string{
+		"channel:manage:broadcast",
+		"channel:edit:commercial",
+		"clips:edit",
+		"user:write:chat",
+		"moderator:manage:chat_messages",
+		"moderator:manage:chat_settings",
+		"moderator:manage:shield_mode",
+	}
+
+	var subscribed []string
+	var rewardGetCalls int
+	host.handler = func(req HTTPRequest) HTTPResponse {
+		switch {
+		case req.Method == "GET" && strings.Contains(req.URL, "/oauth2/validate"):
+			b, _ := json.Marshal(ValidateResponse{
+				ClientID:  "test-client-id",
+				Login:     "streamer",
+				UserID:    "1001",
+				ExpiresIn: 3600,
+				Scopes:    oldScopes,
+			})
+			return HTTPResponse{Status: 200, Body: string(b)}
+		case req.Method == "POST" && strings.Contains(req.URL, "/helix/eventsub/subscriptions"):
+			var body struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal([]byte(req.Body), &body)
+			subscribed = append(subscribed, body.Type)
+			return HTTPResponse{Status: 202, Body: `{"data":[{"status":"enabled"}]}`}
+		case req.Method == "GET" && strings.Contains(req.URL, "/helix/channel_points/custom_rewards"):
+			rewardGetCalls++
+			return HTTPResponse{Status: 200, Body: `{"data":[{"id":"r1","title":"Hydrate","cost":100,"is_enabled":true,"is_paused":false}]}`}
+		case req.Method == "POST" && strings.Contains(req.URL, "/oauth2/device"):
+			return HTTPResponse{Status: 200, Body: `{"device_code":"dev-2","user_code":"ABCD-EFGH","verification_uri":"https://www.twitch.tv/activate","expires_in":600,"interval":5}`}
+		case req.Method == "POST" && strings.Contains(req.URL, "/oauth2/token"):
+			b, _ := json.Marshal(TokenResponse{
+				AccessToken:  "tok-new",
+				RefreshToken: "ref-new",
+				ExpiresIn:    14400,
+				Scope:        strings.Fields(requiredScopes),
+			})
+			return HTTPResponse{Status: 200, Body: string(b)}
+		case req.Method == "GET" && strings.Contains(req.URL, "/helix/users"):
+			return HTTPResponse{Status: 200, Body: `{"data":[{"id":"1001","login":"streamer","display_name":"Streamer"}]}`}
+		default:
+			return HTTPResponse{Status: 404, Body: `{}`}
+		}
+	}
+
+	p := NewPlugin(host)
+	_ = p.HandleEvent(ActionEvent{
+		Type:       "willAppear",
+		Context:    "rw-1",
+		ActionUUID: ActionChannelReward,
+		Settings:   map[string]any{"rewardId": "r1"},
+	})
+	if err := p.OnStart(); err != nil {
+		t.Fatalf("OnStart() error = %v", err)
+	}
+
+	status := settingString(host.globalSettings, SettingAuthStatus)
+	if !strings.Contains(status, "Re-authorization needed") || !strings.Contains(status, "channel:manage:redemptions") {
+		t.Fatalf("expected re-auth status mentioning missing scope, got %q", status)
+	}
+	btnMap, _ := host.globalSettings[SettingAuthConnect].(map[string]any)
+	if btnMap["label"] != "Re-Authorize with Twitch" {
+		t.Fatalf("expected Re-Authorize with Twitch button, got %+v", btnMap)
+	}
+	if v := host.lastVisual(t, "rw-1"); v.Subtitle == nil || *v.Subtitle != "Re-Auth" {
+		t.Fatalf("expected reward tile Re-Auth, got %+v", v)
+	}
+	if rewardGetCalls != 0 {
+		t.Fatalf("expected 0 reward GET calls while scope missing, got %d", rewardGetCalls)
+	}
+
+	// EventSub subscribes only to the 5 non-reward topics while scope is missing.
+	welcome := `{"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"sess-old","keepalive_timeout_seconds":30}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: welcome})
+	if len(subscribed) != 5 {
+		t.Fatalf("expected 5 EventSub subscriptions without redemptions scope, got %d: %v", len(subscribed), subscribed)
+	}
+
+	// Clicking Re-Authorize starts Device Code Flow without signing out; canceling preserves session.
+	if err := p.HandleConfigAction(ConfigActionEvent{Action: SettingAuthConnect}); err != nil {
+		t.Fatalf("HandleConfigAction(reauth) error = %v", err)
+	}
+	if !p.client.Auth().IsSignedIn() {
+		t.Fatal("expected existing session preserved during re-auth")
+	}
+	if err := p.HandleConfigAction(ConfigActionEvent{Action: SettingAuthConnect}); err != nil {
+		t.Fatalf("HandleConfigAction(cancel reauth) error = %v", err)
+	}
+	if !strings.Contains(settingString(host.globalSettings, SettingAuthStatus), "Re-authorization needed") {
+		t.Fatalf("expected canceling re-auth to restore re-auth status, got %q", settingString(host.globalSettings, SettingAuthStatus))
+	}
+
+	// Completing re-auth upgrades scopes, reloads rewards, and re-subscribes all 8 EventSub topics.
+	subscribed = nil
+	if err := p.HandleConfigAction(ConfigActionEvent{Action: SettingAuthConnect}); err != nil {
+		t.Fatalf("HandleConfigAction(reauth 2) error = %v", err)
+	}
+	_ = p.OnTimer(TimerEvent{TimerID: timerAuth})
+	btnMap, _ = host.globalSettings[SettingAuthConnect].(map[string]any)
+	if btnMap["label"] != "Verify Connection" {
+		t.Fatalf("expected Verify Connection button after re-auth, got %+v", btnMap)
+	}
+	if rewardGetCalls != 1 {
+		t.Fatalf("expected rewards fetched after re-auth, got %d", rewardGetCalls)
+	}
+	welcomeNew := `{"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"sess-new","keepalive_timeout_seconds":30}}}`
+	_ = p.OnWSEvent(WSEvent{ConnID: eventSubConnA, Event: "message", Data: welcomeNew})
+	if len(subscribed) != 8 {
+		t.Fatalf("expected 8 EventSub subscriptions after re-auth, got %d: %v", len(subscribed), subscribed)
+	}
+}
+
+func TestValidateTokenDetectsExpiredSessionOn401AndFailedRefresh(t *testing.T) {
+	host := newFakeHost()
+	seedSignedInHost(host)
+	host.handler = func(req HTTPRequest) HTTPResponse {
+		switch {
+		case req.Method == "GET" && strings.Contains(req.URL, "/oauth2/validate"):
+			return HTTPResponse{Status: 401, Body: `{"status":401,"message":"invalid access token"}`}
+		case req.Method == "POST" && strings.Contains(req.URL, "/oauth2/token"):
+			return HTTPResponse{Status: 400, Body: `{"status":400,"message":"Invalid refresh token"}`}
+		default:
+			return HTTPResponse{Status: 404, Body: `{}`}
+		}
+	}
+
+	p := NewPlugin(host)
+	_ = p.HandleEvent(ActionEvent{Type: "willAppear", Context: "v1", ActionUUID: ActionViewerCount})
+	if err := p.OnStart(); err != nil {
+		t.Fatalf("OnStart() error = %v", err)
+	}
+
+	if p.client.Auth().IsSignedIn() {
+		t.Fatal("expected dead session cleared on 401 + failed refresh")
+	}
+	if got := p.client.EffectiveClientID(); got != "test-client-id" {
+		t.Fatalf("expected ClientID preserved, got %q", got)
+	}
+	status := settingString(host.globalSettings, SettingAuthStatus)
+	if !strings.Contains(status, "Session expired") {
+		t.Fatalf("expected Session expired status, got %q", status)
+	}
+	btnMap, _ := host.globalSettings[SettingAuthConnect].(map[string]any)
+	if btnMap["label"] != "Sign In with Twitch" {
+		t.Fatalf("expected Sign In with Twitch button, got %+v", btnMap)
+	}
+	if len(host.wsConnects) != 0 {
+		t.Fatalf("expected EventSub not started for expired session, got %+v", host.wsConnects)
+	}
+	if v := host.lastVisual(t, "v1"); v.Subtitle == nil || *v.Subtitle != "Sign In" {
+		t.Fatalf("expected active tile to show Sign In, got %+v", v)
+	}
+}
+
+func TestValidateTokenTransientErrorPreservesSession(t *testing.T) {
+	host := newFakeHost()
+	seedSignedInHost(host)
+	host.handler = func(req HTTPRequest) HTTPResponse {
+		switch {
+		case req.Method == "GET" && strings.Contains(req.URL, "/oauth2/validate"):
+			return HTTPResponse{Error: "network timeout"}
+		case req.Method == "GET" && strings.Contains(req.URL, "/helix/channel_points/custom_rewards"):
+			return HTTPResponse{Status: 200, Body: `{"data":[]}`}
+		default:
+			return HTTPResponse{Status: 404, Body: `{}`}
+		}
+	}
+
+	p := NewPlugin(host)
+	if err := p.OnStart(); err != nil {
+		t.Fatalf("OnStart() error = %v", err)
+	}
+	if !p.client.Auth().IsSignedIn() {
+		t.Fatal("expected transient validate error to preserve session")
+	}
+	if len(host.wsConnects) != 1 {
+		t.Fatalf("expected EventSub to still connect on transient validate error, got %+v", host.wsConnects)
 	}
 }
